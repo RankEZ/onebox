@@ -119,29 +119,87 @@ if [ -t 0 ]; then
     esac
 fi
 
-# 4. Check latest version of PAM
+# 4. Fetch release manifest & resolve the correct version.
+#    The manifest (releases.json) is authoritative for per-component versions
+#    and supported upgrade paths. Falls back to a date-based probe if missing.
+export MANIFEST_URL="${MANIFEST_URL:-"${DOWNLOAD_BASE_URL}/releases.json"}"
+MANIFEST_FILE="/tmp/rankez-releases.json"
+HAVE_PY=0
+command -v python3 >/dev/null 2>&1 && HAVE_PY=1
+
+manifest_py() {
+    python3 - "$MANIFEST_FILE" "$@" <<'PYEOF' 2>/dev/null
+import json, sys
+def vkey(s):
+    try:
+        return tuple(int(x) for x in str(s).split('.'))
+    except Exception:
+        return (0,)
+try:
+    m = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit
+rel = m.get("releases", {})
+task = sys.argv[2]
+a = sys.argv[3:]
+if task == "latest_all":
+    vals = [v for v in m.get("latest_by_major", {}).values() if v]
+    print(max(vals, key=vkey) if vals else "")
+elif task == "component":
+    r = a[0] if len(a) > 0 else ""
+    c = a[1] if len(a) > 1 else ""
+    print(rel.get(r, {}).get("components", {}).get(c, ""))
+elif task == "upgrade_from":
+    r = a[0] if a else ""
+    print(" ".join(rel.get(r, {}).get("upgrade_from", [])))
+PYEOF
+}
+
+comp_ver() {
+    # $1 = release version, $2 = component name -> resolved component version.
+    # Falls back to the release version when the manifest is unavailable or the
+    # release has no entry for that component.
+    local v=""
+    if [ "$MANIFEST_OK" = "1" ]; then
+        v=$(manifest_py component "$1" "$2")
+    fi
+    echo "${v:-$1}"
+}
+
+MANIFEST_OK=0
+LATEST=""
+echo ""
+echo "Fetching release manifest (${MANIFEST_URL}) ..."
+if [ "$HAVE_PY" = "1" ] && curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fsSL "$MANIFEST_URL" -o "$MANIFEST_FILE"; then
+    MANIFEST_OK=1
+    LATEST=$(manifest_py latest_all)
+    echo "[+] Manifest loaded. Latest release: ${LATEST:-unknown}"
+else
+    echo "[!] Manifest unavailable; falling back to date-based version probe."
+fi
+
+# Fallback date-based probe (for repositories without releases.json)
 CURRENT_YEAR=$(date +%Y)
 CURRENT_MONTH=$((10#$(date +%m)))
 CALC_MAJOR=$((CURRENT_YEAR - 2021))
 CALC_MINOR=$CURRENT_MONTH
-
-echo ""
-echo "Checking remote repository for latest available release..."
 DETECTED_VERSION=""
-
-for m in $CALC_MINOR $((CALC_MINOR - 1)); do
-    if [ $m -le 0 ]; then continue; fi
-    for p in 3 2 1 0; do
-        TEST_V="${CALC_MAJOR}.${m}.${p}"
-        HTTP_CODE=$(curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -sI -o /dev/null -w "%{http_code}" --connect-timeout 2 "${DOWNLOAD_BASE_URL}/${TEST_V}/pam-vault-${TEST_V}.tar.gz" || true)
-        if [ "$HTTP_CODE" = "200" ]; then
-            DETECTED_VERSION="$TEST_V"
-            break 2
-        fi
+if [ "$MANIFEST_OK" = "0" ]; then
+    echo "Probing remote repository for latest available release..."
+    for m in $CALC_MINOR $((CALC_MINOR - 1)); do
+        if [ $m -le 0 ]; then continue; fi
+        for p in 3 2 1 0; do
+            TEST_V="${CALC_MAJOR}.${m}.${p}"
+            HTTP_CODE=$(curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -sI -o /dev/null -w "%{http_code}" --connect-timeout 2 "${DOWNLOAD_BASE_URL}/${TEST_V}/pam-vault-${TEST_V}.tar.gz" || true)
+            if [ "$HTTP_CODE" = "200" ]; then
+                DETECTED_VERSION="$TEST_V"
+                break 2
+            fi
+        done
     done
-done
+fi
 
-DEFAULT_VERSION=${DETECTED_VERSION:-"${CALC_MAJOR}.${CALC_MINOR}.0"}
+DEFAULT_VERSION=${LATEST:-${DETECTED_VERSION:-"${CALC_MAJOR}.${CALC_MINOR}.0"}}
 
 if [ -n "$2" ]; then
     export VERSION="$2"
@@ -273,16 +331,31 @@ export PACKAGE_HOME="/root/packages/$VERSION"
 mkdir -p "$PACKAGE_HOME"
 cd "$PACKAGE_HOME"
 
+# Resolve per-component versions from the manifest (each component may ship at a
+# different version than the release, e.g. cp=5.9.0 within release 5.10.0).
+VAULT_VERSION=$(comp_ver "$VERSION" vault)
+PAC_VERSION=$(comp_ver "$VERSION" pac)
+PSM_VERSION=$(comp_ver "$VERSION" psm)
+CPM_VERSION=$(comp_ver "$VERSION" cpm)
+if [ "$INSTALL_CP" = "true" ]; then
+    CP_VERSION=$(comp_ver "$VERSION" cp)
+fi
+
 echo "--------------------------------------------------"
-echo "Downloading core packages for version ${VERSION}..."
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${VERSION}.tar.gz"
+echo "Resolved component versions for release ${VERSION}:"
+echo "  vault=$VAULT_VERSION  pac=$PAC_VERSION  psm=$PSM_VERSION  cpm=$CPM_VERSION"
+if [ "$INSTALL_CP" = "true" ]; then echo "  cp=$CP_VERSION"; fi
+echo ""
+
+echo "Downloading core packages..."
+curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
+curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
+curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${PSM_VERSION}.tar.gz"
+curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${CPM_VERSION}.tar.gz"
 
 if [ "$INSTALL_CP" = "true" ]; then
     echo "Downloading Credential Provider (CP) package..."
-    curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cp-${VERSION}.tar.gz"
+    curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cp-${CP_VERSION}.tar.gz"
 fi
 
 for file in ./*.tar.gz; do tar xvf "$file"; done
@@ -322,20 +395,20 @@ export PAM_REGISTER_PASSWORD
 # D. Installation Process
 echo "--------------------------------------------------"
 echo "Installing Vault..."
-cd "$PACKAGE_HOME/pam-vault-$VERSION" || { echo "Error: Directory pam-vault-$VERSION not found"; exit 1; }
+cd "$PACKAGE_HOME/pam-vault-$VAULT_VERSION" || { echo "Error: Directory pam-vault-$VAULT_VERSION not found"; exit 1; }
 bash ./install.sh
 sleep 180
 
 echo "--------------------------------------------------"
 echo "Installing PAC..."
-cd "$PACKAGE_HOME/pam-pac-$VERSION" || { echo "Error: Directory pam-pac-$VERSION not found"; exit 1; }
+cd "$PACKAGE_HOME/pam-pac-$PAC_VERSION" || { echo "Error: Directory pam-pac-$PAC_VERSION not found"; exit 1; }
 sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
 bash ./install.sh
 sleep 30
 
 echo "--------------------------------------------------"
 echo "Installing PSM..."
-cd "$PACKAGE_HOME/pam-psm-$VERSION" || { echo "Error: Directory pam-psm-$VERSION not found"; exit 1; }
+cd "$PACKAGE_HOME/pam-psm-$PSM_VERSION" || { echo "Error: Directory pam-psm-$PSM_VERSION not found"; exit 1; }
 sed -i "s/^CONNECT_PSM_ADDRESS=.*$/CONNECT_PSM_ADDRESS=${PSM_IP}/g" install.conf
 sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
 bash ./install.sh
@@ -343,7 +416,7 @@ sleep 30
 
 echo "--------------------------------------------------"
 echo "Installing CPM..."
-cd "$PACKAGE_HOME/pam-cpm-$VERSION" || { echo "Error: Directory pam-cpm-$VERSION not found"; exit 1; }
+cd "$PACKAGE_HOME/pam-cpm-$CPM_VERSION" || { echo "Error: Directory pam-cpm-$CPM_VERSION not found"; exit 1; }
 sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
 bash ./install.sh
 sleep 30
@@ -351,7 +424,7 @@ sleep 30
 if [ "$INSTALL_CP" = "true" ]; then
     echo "--------------------------------------------------"
     echo "Installing Credential Provider (CP)..."
-    cd "$PACKAGE_HOME/pam-cp-$VERSION" || { echo "Error: Directory pam-cp-$VERSION not found"; exit 1; }
+    cd "$PACKAGE_HOME/pam-cp-$CP_VERSION" || { echo "Error: Directory pam-cp-$CP_VERSION not found"; exit 1; }
     if [ -f "register.conf" ]; then
         sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
     fi
