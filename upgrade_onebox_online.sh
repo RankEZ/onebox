@@ -92,6 +92,10 @@ echo "[+] Detected OS Family: $OS_FAMILY (ID: $ID)"
 ADDRESS_ARG=$1
 export DOWNLOAD_BASE_URL=${3:-"https://download.rankez.co/product/pam"}
 
+# Custom install path (default /opt). Must match the path the original install used.
+# Each component lives under $INSTALL_PATH/<comp>. Set INSTALL_PATH=/data to override.
+export INSTALL_PATH="${INSTALL_PATH:-/opt}"
+
 # 2. IP Address Detection / Prompt (kept for consistency; address is informational here)
 if [ -n "$ADDRESS_ARG" ]; then
     export address="$ADDRESS_ARG"
@@ -241,13 +245,13 @@ echo ""
 echo "--------------------------------------------------"
 echo "Checking current installed version..."
 CURRENT_VERSION=""
-if [ -f /opt/vault/version ]; then
-    CURRENT_VERSION=$(cat /opt/vault/version | tr -d '\n')
-elif [ -f /opt/vault/VERSION ]; then
-    CURRENT_VERSION=$(cat /opt/vault/VERSION | tr -d '\n')
+if [ -f "$INSTALL_PATH/vault/version" ]; then
+    CURRENT_VERSION=$(cat "$INSTALL_PATH/vault/version" | tr -d '\n')
+elif [ -f "$INSTALL_PATH/vault/VERSION" ]; then
+    CURRENT_VERSION=$(cat "$INSTALL_PATH/vault/VERSION" | tr -d '\n')
 fi
 if [ -z "$CURRENT_VERSION" ]; then
-    echo "[!] Could not determine current version from /opt/vault/version." >&2
+    echo "[!] Could not determine current version from $INSTALL_PATH/vault/version." >&2
     echo "[!] Unable to validate the upgrade path. Aborting." >&2
     exit 1
 fi
@@ -331,7 +335,7 @@ run_downgrade() {
     cd "$PACKAGE_HOME"
     for comp in vault pac psm cpm; do
         echo "[rollback] Pausing $comp ..."
-        [ -f "/opt/$comp/bin/docker-compose.yml" ] && docker-compose -f "/opt/$comp/bin/docker-compose.yml" stop || true
+        [ -f "$INSTALL_PATH/$comp/bin/docker-compose.yml" ] && docker-compose -f "$INSTALL_PATH/$comp/bin/docker-compose.yml" stop || true
     done
     for comp in vault pac psm cpm; do
         case "$comp" in
@@ -372,6 +376,11 @@ for file in ./pam-vault-${VAULT_VERSION}.tar.gz ./pam-pac-${PAC_VERSION}.tar.gz 
 done
 rm -f ./pam-*.tar.gz
 
+# Apply custom install path (INSTALL_PATH) to each component's install.conf before upgrade.
+for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
+    [ -f "$conf" ] && sed -i "s|^INSTALL_PATH=.*$|INSTALL_PATH=${INSTALL_PATH}|g" "$conf"
+done
+
 # G. Stop services in reverse order (CPM -> PSM -> PAC -> Vault)
 UPGRADE_PHASE="stop"
 echo ""
@@ -380,7 +389,7 @@ echo " Stopping services (CPM -> PSM -> PAC -> Vault) ..."
 echo "=================================================================="
 for comp in cpm psm pac vault; do
     echo "[stop] $comp ..."
-    ( cd "/opt/$comp/bin" && docker-compose stop )
+    ( cd "$INSTALL_PATH/$comp/bin" && docker-compose stop )
 done
 
 # H. Execute in-place upgrade scripts (Vault -> PAC -> PSM -> CPM)
@@ -415,7 +424,7 @@ docker ps
 echo ""
 echo "Version files:"
 for comp in vault pac psm cpm; do
-    echo "  $comp: $(cat /opt/$comp/version 2>/dev/null || cat /opt/$comp/VERSION 2>/dev/null || echo 'unknown')"
+    echo "  $comp: $(cat "$INSTALL_PATH/$comp/version" 2>/dev/null || cat "$INSTALL_PATH/$comp/VERSION" 2>/dev/null || echo 'unknown')"
 done
 
 if [ -t 0 ]; then

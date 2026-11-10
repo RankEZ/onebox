@@ -80,7 +80,19 @@ The script automatically configures the host firewall (`ufw` or `firewalld`) to 
 This script installs RankEZ Onebox using locally packaged files. It is ideal for air-gapped environments or systems with limited network access.
 
 ### Preparation
-Download the **Offline Bundle** from RankEZ representative and put it alongside the script. Expected structure:
+You need an **Offline Bundle** (`onebox-offline-{os}-v{version}.tar.gz`). Get it in one of two ways:
+
+1. **From your RankEZ representative** — request the bundle matching your target OS and version.
+2. **Generate it yourself** — use the bundle generator in the
+   [`rankez-ansible-upgrade`](https://github.com/RankEZ/rankez-ansible-upgrade) repository:
+   ```bash
+   git clone https://github.com/RankEZ/rankez-ansible-upgrade
+   cd rankez-ansible-upgrade
+   # set ZENDESK_EMAIL / ZENDESK_PASSWORD in a .env file at the repo root
+   ./scripts/prep_offline_bundle.sh --os rhel --version 5.9.0 [--with-cp]
+   ```
+
+Place the bundle alongside the script:
 ```text
 ./install_onebox_offline.sh
 ./onebox-offline-{os}-v{version}.tar.gz
@@ -101,6 +113,29 @@ sudo bash install_onebox_offline.sh <YOUR_SERVER_IP>
 2. **CP Detection:** Automatically detects if `pam-cp-*.tar.gz` exists in `packages/`.
 3. **Confirmation:** Review summary and confirm to proceed.
 4. **Admin Password:** Set password for `admin` user (default: `123456`). **Change immediately.**
+
+---
+
+## Custom Install Path
+
+By default all components install under `/opt` (`/opt/vault`, `/opt/pac`, `/opt/psm`, `/opt/cpm`).
+To install (or upgrade) into a different root, set the `INSTALL_PATH` environment variable when
+running any of the scripts:
+
+```bash
+sudo INSTALL_PATH=/data bash install_onebox_online.sh <YOUR_SERVER_IP> 5.9.0
+# or
+sudo INSTALL_PATH=/data bash install_onebox_offline.sh <YOUR_SERVER_IP>
+# or, to upgrade an existing custom-path install
+sudo INSTALL_PATH=/data bash upgrade_onebox_online.sh <YOUR_SERVER_IP> 5.9.0
+```
+
+Components then land under `$INSTALL_PATH/<component>` (e.g. `/data/vault`). The upgrade script
+reads the same variable to locate the existing install and stop/verify services, so **`INSTALL_PATH`
+must match the path the original installation used**.
+
+Note: `install_onebox_offline.sh` extracts packages to `/root/packages/<version>` regardless of
+`INSTALL_PATH` — that is a temporary staging location, not the final install path.
 
 ---
 

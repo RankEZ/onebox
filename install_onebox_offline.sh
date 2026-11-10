@@ -21,6 +21,9 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Custom install path (default /opt). Each component installs under $INSTALL_PATH/<comp>.
+export INSTALL_PATH="${INSTALL_PATH:-/opt}"
+
 # 1. Detect Target OS
 if [ -f /etc/os-release ]; then
     . /etc/os-release
@@ -63,6 +66,11 @@ fi
 PAM_VAULT_FILE=$(ls "${SCRIPT_DIR}"/packages/pam-vault-*.tar.gz 2>/dev/null | head -n 1 || true)
 if [ -z "$PAM_VAULT_FILE" ]; then
     echo "Error: No pam-vault tarball found in ${SCRIPT_DIR}/packages/" >&2
+    echo "" >&2
+    echo "No offline bundle found. To build one, use the bundle generator from:" >&2
+    echo "  https://github.com/RankEZ/rankez-ansible-upgrade" >&2
+    echo "  (scripts/prep_offline_bundle.sh --os rhel|ubuntu --version X.Y.Z [--with-cp])" >&2
+    echo "" >&2
     exit 1
 fi
 
@@ -217,6 +225,11 @@ echo "--------------------------------------------------"
 echo "[+] Unpacking PAM tarballs into $PACKAGE_HOME..."
 for file in "${SCRIPT_DIR}"/packages/pam-*.tar.gz; do
     [ -f "$file" ] && tar -xvf "$file" -C "$PACKAGE_HOME"
+done
+
+# Apply custom install path (INSTALL_PATH) to each component's install.conf before install.
+for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
+    [ -f "$conf" ] && sed -i "s|^INSTALL_PATH=.*$|INSTALL_PATH=${INSTALL_PATH}|g" "$conf"
 done
 
 # 8. Setup PAM Admin Credentials (Headless Safe)

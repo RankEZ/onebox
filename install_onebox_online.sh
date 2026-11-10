@@ -85,6 +85,9 @@ echo "[+] Detected OS Family: $OS_FAMILY (ID: $ID, Firewall Manager: $FIREWALL_T
 ADDRESS_ARG=$1
 export DOWNLOAD_BASE_URL=${3:-"https://download.rankez.co/product/pam"}
 
+# Custom install path (default /opt). Each component installs under $INSTALL_PATH/<comp>.
+export INSTALL_PATH="${INSTALL_PATH:-/opt}"
+
 # 2. IP Address Detection / Prompt
 if [ -n "$ADDRESS_ARG" ]; then
     export address="$ADDRESS_ARG"
@@ -360,6 +363,11 @@ fi
 
 for file in ./*.tar.gz; do tar xvf "$file"; done
 rm -rf ./pam-*.tar.gz
+
+# Apply custom install path (INSTALL_PATH) to each component's install.conf before install.
+for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
+    [ -f "$conf" ] && sed -i "s|^INSTALL_PATH=.*$|INSTALL_PATH=${INSTALL_PATH}|g" "$conf"
+done
 
 # C. Credentials Setup
 export VAULT_IP=$address
