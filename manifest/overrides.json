@@ -1,3 +1,40 @@
 {
-  "_comment": "Hand-edited overrides, applied on top of every scrape. Add a release object here to make it survive the next tools/fetch_release_manifest.py run (it is marked 'manual'). Example: \"5.10.0\": { \"components\": { \"vault\": \"5.10.0\" }, \"upgrade_from\": [\"5.6.0\",\"5.7.0\",\"5.8.0\",\"5.9.0\"] }"
+  "_comment": "Hand-edited overrides, applied on top of every scrape. Add a release object here to make it survive the next tools/fetch_release_manifest.py run (it is marked 'manual'). Example: \"5.10.0\": { \"components\": { \"vault\": \"5.10.0\" }, \"upgrade_from\": [\"5.6.0\",\"5.7.0\",\"5.8.0\",\"5.9.0\"] }",
+  "5.12.0": {
+    "major": "5",
+    "manual": true,
+    "components": {
+      "cp": "5.12.0",
+      "cpm": "5.12.0",
+      "pac": "5.12.0",
+      "psm": "5.12.0",
+      "vault": "5.12.0"
+    },
+    "extra": {
+      "remoteapp": "5.11.0",
+      "utility": "5.12.0"
+    }
+  },
+  "5.11.0": {
+    "major": "5",
+    "manual": true,
+    "components": {
+      "cp": "5.11.0",
+      "cpm": "5.11.0",
+      "pac": "5.11.0",
+      "psm": "5.11.0",
+      "vault": "5.11.0"
+    },
+    "extra": {
+      "remoteapp": "5.11.0",
+      "utility": "5.11.0"
+    },
+    "upgrade_from": [
+      "5.10.0",
+      "5.9.0",
+      "5.8.0",
+      "5.7.0",
+      "5.6.0"
+    ]
+  }
 }

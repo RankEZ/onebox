@@ -198,14 +198,17 @@ fi
 # 3. Fetch release manifest & resolve the correct version.
 #    The manifest (releases.json) is authoritative for per-component versions
 #    and supported upgrade paths. Falls back to a date-based probe if missing.
-export MANIFEST_URL="${MANIFEST_URL:-"${DOWNLOAD_BASE_URL}/releases.json"}"
+# The manifest is public on GitHub (no login needed). The authenticated download
+# server copy is only used as a fallback and for the credential check.
+export MANIFEST_URL="${MANIFEST_URL:-"https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json"}"
+AUTH_PROBE_URL="${DOWNLOAD_BASE_URL}/releases.json"
 MANIFEST_FILE="/tmp/rankez-releases.json"
 
 # 4.0 Credential preflight: fail fast with a clear message instead of a bare curl 401 later.
 echo "[+] Verifying repository credentials against ${DOWNLOAD_BASE_URL} ..."
 PRE_TRIES=0
 while :; do
-    PRE_CODE=$(curl -K "$CURL_AUTH_CFG" -s -o /dev/null -w "%{http_code}" --connect-timeout 10 -L "$MANIFEST_URL" || true)
+    PRE_CODE=$(curl -K "$CURL_AUTH_CFG" -s -o /dev/null -w "%{http_code}" --connect-timeout 10 -L "$AUTH_PROBE_URL" || true)
     case "$PRE_CODE" in
         200) echo "[+] Credentials accepted."; break ;;
         401)
@@ -216,7 +219,7 @@ while :; do
             fi
             echo "Error: HTTP 401 - repository rejected the Zendesk login (${ZENDESK_EMAIL})." >&2
             echo "  - Check the password (no CRLF/quotes/trailing spaces in .env) and that the account is active." >&2
-            echo "  - Verify manually: curl -I -u 'email:password' ${MANIFEST_URL}" >&2
+            echo "  - Verify manually: curl -I -u 'email:password' ${AUTH_PROBE_URL}" >&2
             exit 1 ;;
         403) echo "Error: HTTP 403 - credentials valid but not entitled to this repository." >&2
              echo "  Contact RankEZ Support to enable access for ${ZENDESK_EMAIL}." >&2
@@ -224,7 +227,7 @@ while :; do
         404) echo "[!] Manifest not found (404); will fall back to version probe. Credentials not yet verified."; break ;;
         000|"") echo "Error: cannot reach ${DOWNLOAD_BASE_URL} (network/DNS/TLS problem)." >&2
              exit 1 ;;
-        *)   echo "[!] Unexpected HTTP ${PRE_CODE} from ${MANIFEST_URL}; continuing." >&2; break ;;
+        *)   echo "[!] Unexpected HTTP ${PRE_CODE} from ${AUTH_PROBE_URL}; continuing." >&2; break ;;
     esac
 done
 HAVE_PY=0
@@ -273,7 +276,16 @@ MANIFEST_OK=0
 LATEST=""
 echo ""
 echo "Fetching release manifest (${MANIFEST_URL}) ..."
-if [ "$HAVE_PY" = "1" ] && curl -K "$CURL_AUTH_CFG" -fsSL "$MANIFEST_URL" -o "$MANIFEST_FILE"; then
+fetch_manifest() {
+    # $1 = URL. Only send credentials to the download server, never to other hosts.
+    local url="$1"
+    if [[ "$url" == "${DOWNLOAD_BASE_URL}"* ]]; then
+        curl -K "$CURL_AUTH_CFG" -fsSL --connect-timeout 10 "$url" -o "$MANIFEST_FILE"
+    else
+        curl -fsSL --connect-timeout 10 "$url" -o "$MANIFEST_FILE"
+    fi
+}
+if [ "$HAVE_PY" = "1" ] && { fetch_manifest "$MANIFEST_URL" || { echo "[!] Primary manifest unavailable; trying ${AUTH_PROBE_URL} ..."; fetch_manifest "$AUTH_PROBE_URL"; }; } && [ -n "$(manifest_py latest_all)" ]; then
     MANIFEST_OK=1
     LATEST=$(manifest_py latest_all)
     echo "[+] Manifest loaded. Latest release: ${LATEST:-unknown}"
@@ -476,6 +488,15 @@ echo "--------------------------------------------------"
 echo "Resolved component versions for release ${VERSION}:"
 echo "  vault=$VAULT_VERSION  pac=$PAC_VERSION  psm=$PSM_VERSION  cpm=$CPM_VERSION"
 echo ""
+# Pre-download check: confirm the core package is reachable with these credentials.
+_chk=$(curl -K "$CURL_AUTH_CFG" -sI -L -o /dev/null -w "%{http_code}" --connect-timeout 10 "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz" || true)
+case "$_chk" in
+    200) ;;
+    401) echo "Error: HTTP 401 on package download - credentials rejected." >&2; exit 1 ;;
+    403) echo "Error: HTTP 403 - account not entitled to release ${VERSION}." >&2; exit 1 ;;
+    404) echo "Error: HTTP 404 - release ${VERSION} (vault ${VAULT_VERSION}) not found on ${DOWNLOAD_BASE_URL}. Check the version / manifest." >&2; exit 1 ;;
+    *)   echo "[!] Package pre-check returned HTTP ${_chk:-none}; continuing." >&2 ;;
+esac
 echo "Downloading packages..."
 curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
 curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
