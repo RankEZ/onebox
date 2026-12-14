@@ -47,18 +47,103 @@ fi
 
 # 0.2 Load .env File & Check Credentials
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -f "$SCRIPT_DIR/.env" ]; then
-    echo "[+] Loading credentials from $SCRIPT_DIR/.env..."
-    set -a
-    source "$SCRIPT_DIR/.env"
-    set +a
+ENV_FILE="$SCRIPT_DIR/.env"
+CURL_AUTH_CFG=""
+
+cleanup_auth() { [ -n "$CURL_AUTH_CFG" ] && rm -f "$CURL_AUTH_CFG"; return 0; }
+trap cleanup_auth EXIT
+
+# Write a private curl config (-K) holding the login, so the password never
+# shows up in `ps` / process listings.
+write_auth_cfg() {
+    [ -n "$CURL_AUTH_CFG" ] || CURL_AUTH_CFG="$(mktemp)"
+    chmod 600 "$CURL_AUTH_CFG"
+    local u="${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}"
+    u="${u//\\/\\\\}"; u="${u//\"/\\\"}"
+    printf 'user = "%s"\n' "$u" > "$CURL_AUTH_CFG"
+}
+
+prompt_creds() {
+    read -r -p "Zendesk email: " ZENDESK_EMAIL
+    read -r -s -p "Zendesk password (hidden): " ZENDESK_PASSWORD
+    echo ""
+    export ZENDESK_EMAIL ZENDESK_PASSWORD
+}
+
+# Parse .env literally (no shell evaluation) so passwords containing
+# $ # ! ` quotes or spaces survive. Warns (never prints the password) about
+# BOM, CRLF, spaces around '=', odd key names, and duplicate keys.
+load_env_file() {
+    local f="$1" _line _k _v _seen=" " _first=1 _cr=0 _up
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        if [ "$_first" = 1 ]; then
+            _first=0
+            case "$_line" in
+                $'\xef\xbb\xbf'*)
+                    echo "[!] .env starts with a UTF-8 BOM (Windows editor); ignoring it." >&2
+                    _line="${_line#$'\xef\xbb\xbf'}" ;;
+            esac
+        fi
+        if [[ "$_line" == *$'\r' ]]; then _cr=1; _line="${_line%$'\r'}"; fi
+        case "$_line" in ''|'#'*) continue ;; esac
+        _line="${_line#export }"
+        if [[ "$_line" != *=* ]]; then
+            echo "[!] .env: ignoring line without '=' (no value)." >&2; continue
+        fi
+        _k="${_line%%=*}"; _v="${_line#*=}"
+        if [[ "$_k" =~ [[:space:]]$ || "$_v" =~ ^[[:space:]] ]]; then
+            echo "[!] .env: spaces around '=' for key '${_k%% *}'; trimmed (write KEY=value)." >&2
+            _k="${_k%"${_k##*[![:space:]]}"}"; _v="${_v#"${_v%%[![:space:]]*}"}"
+        fi
+        [[ "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "[!] .env: ignoring invalid key name." >&2; continue; }
+        if [[ "$_v" =~ ^\"(.*)\"$ ]] || [[ "$_v" =~ ^\'(.*)\'$ ]]; then _v="${BASH_REMATCH[1]}"; fi
+        _up="$(echo "$_k" | tr '[:lower:]' '[:upper:]')"
+        case "$_up" in
+            ZENDESK_EMAIL|ZENDESK_PASSWORD)
+                if [ "$_k" != "$_up" ]; then
+                    echo "[!] .env: key '$_k' should be upper-case; using $_up." >&2; _k="$_up"
+                fi ;;
+            *ZEN*|*PASS*|*MAIL*)
+                echo "[!] .env: unknown key '$_k' (expected ZENDESK_EMAIL / ZENDESK_PASSWORD) - possible typo." >&2 ;;
+        esac
+        case "$_seen" in *" $_k "*) echo "[!] .env: duplicate key '$_k'; last value wins." >&2 ;; esac
+        _seen="$_seen$_k "
+        export "$_k=$_v"
+    done < "$f"
+    if [ "$_cr" = 1 ]; then
+        echo "[!] .env has Windows (CRLF) line endings; handled, but consider: dos2unix .env" >&2
+    fi
+}
+
+if [ -f "$ENV_FILE" ]; then
+    echo "[+] Loading credentials from $ENV_FILE..."
+    load_env_file "$ENV_FILE"
+    if [ "$(stat -c '%a' "$ENV_FILE" 2>/dev/null)" != "600" ]; then
+        echo "[!] $ENV_FILE permissions are not 600 (run: chmod 600 .env)." >&2
+    fi
 fi
 
 if [ -z "$ZENDESK_EMAIL" ] || [ -z "$ZENDESK_PASSWORD" ]; then
-    echo "Error: Missing Zendesk credentials." >&2
-    echo "Please define ZENDESK_EMAIL and ZENDESK_PASSWORD in a .env file or set them as environment variables." >&2
-    exit 1
+    echo "[!] Zendesk credentials not found in .env or environment." >&2
+    if [ -t 0 ]; then
+        prompt_creds
+    fi
+    if [ -z "$ZENDESK_EMAIL" ] || [ -z "$ZENDESK_PASSWORD" ]; then
+        echo "Error: Missing Zendesk credentials." >&2
+        echo "Define ZENDESK_EMAIL and ZENDESK_PASSWORD in $ENV_FILE (see .env.example) or export them." >&2
+        exit 1
+    fi
 fi
+
+# Sanity-check credential formatting (values are never printed except the email).
+if [[ "$ZENDESK_EMAIL" != *@*.* ]]; then
+    echo "[!] ZENDESK_EMAIL does not look like an email address: '$ZENDESK_EMAIL'" >&2
+fi
+if [[ "$ZENDESK_EMAIL$ZENDESK_PASSWORD" =~ ^[[:space:]]|[[:space:]]$ ]] || [[ "$ZENDESK_EMAIL" =~ [[:space:]] ]]; then
+    echo "[!] Credentials contain leading/trailing whitespace (or CR); check your .env." >&2
+fi
+echo "[+] Using login: ${ZENDESK_EMAIL} (password: ${#ZENDESK_PASSWORD} characters)"
+write_auth_cfg
 
 # 1. Detect OS Type
 if [ -f /etc/os-release ]; then
@@ -71,9 +156,9 @@ if [ -f /etc/os-release ]; then
             OS_FAMILY="rhel"
             ;;
         *)
-            if [[ "$ID_LIKE" =~ "debian" ]]; then
+            if [[ "$ID_LIKE" =~ debian ]]; then
                 OS_FAMILY="debian"
-            elif [[ "$ID_LIKE" =~ "rhel|fedora|centos" ]]; then
+            elif [[ "$ID_LIKE" =~ rhel|fedora|centos ]]; then
                 OS_FAMILY="rhel"
             else
                 echo "Error: Unsupported OS ($ID)." >&2
@@ -115,6 +200,33 @@ fi
 #    and supported upgrade paths. Falls back to a date-based probe if missing.
 export MANIFEST_URL="${MANIFEST_URL:-"${DOWNLOAD_BASE_URL}/releases.json"}"
 MANIFEST_FILE="/tmp/rankez-releases.json"
+
+# 4.0 Credential preflight: fail fast with a clear message instead of a bare curl 401 later.
+echo "[+] Verifying repository credentials against ${DOWNLOAD_BASE_URL} ..."
+PRE_TRIES=0
+while :; do
+    PRE_CODE=$(curl -K "$CURL_AUTH_CFG" -s -o /dev/null -w "%{http_code}" --connect-timeout 10 -L "$MANIFEST_URL" || true)
+    case "$PRE_CODE" in
+        200) echo "[+] Credentials accepted."; break ;;
+        401)
+            if [ -t 0 ] && [ "$PRE_TRIES" -lt 2 ]; then
+                PRE_TRIES=$((PRE_TRIES + 1))
+                echo "[!] HTTP 401 - login rejected for ${ZENDESK_EMAIL}. Please re-enter (attempt $((PRE_TRIES + 1))/3)." >&2
+                prompt_creds; write_auth_cfg; continue
+            fi
+            echo "Error: HTTP 401 - repository rejected the Zendesk login (${ZENDESK_EMAIL})." >&2
+            echo "  - Check the password (no CRLF/quotes/trailing spaces in .env) and that the account is active." >&2
+            echo "  - Verify manually: curl -I -u 'email:password' ${MANIFEST_URL}" >&2
+            exit 1 ;;
+        403) echo "Error: HTTP 403 - credentials valid but not entitled to this repository." >&2
+             echo "  Contact RankEZ Support to enable access for ${ZENDESK_EMAIL}." >&2
+             exit 1 ;;
+        404) echo "[!] Manifest not found (404); will fall back to version probe. Credentials not yet verified."; break ;;
+        000|"") echo "Error: cannot reach ${DOWNLOAD_BASE_URL} (network/DNS/TLS problem)." >&2
+             exit 1 ;;
+        *)   echo "[!] Unexpected HTTP ${PRE_CODE} from ${MANIFEST_URL}; continuing." >&2; break ;;
+    esac
+done
 HAVE_PY=0
 command -v python3 >/dev/null 2>&1 && HAVE_PY=1
 
@@ -161,7 +273,7 @@ MANIFEST_OK=0
 LATEST=""
 echo ""
 echo "Fetching release manifest (${MANIFEST_URL}) ..."
-if [ "$HAVE_PY" = "1" ] && curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fsSL "$MANIFEST_URL" -o "$MANIFEST_FILE"; then
+if [ "$HAVE_PY" = "1" ] && curl -K "$CURL_AUTH_CFG" -fsSL "$MANIFEST_URL" -o "$MANIFEST_FILE"; then
     MANIFEST_OK=1
     LATEST=$(manifest_py latest_all)
     echo "[+] Manifest loaded. Latest release: ${LATEST:-unknown}"
@@ -181,7 +293,7 @@ if [ "$MANIFEST_OK" = "0" ]; then
         if [ $m -le 0 ]; then continue; fi
         for p in 3 2 1 0; do
             TEST_V="${CALC_MAJOR}.${m}.${p}"
-            HTTP_CODE=$(curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -sI -o /dev/null -w "%{http_code}" --connect-timeout 2 "${DOWNLOAD_BASE_URL}/${TEST_V}/pam-vault-${TEST_V}.tar.gz" || true)
+            HTTP_CODE=$(curl -K "$CURL_AUTH_CFG" -sI -o /dev/null -w "%{http_code}" --connect-timeout 2 "${DOWNLOAD_BASE_URL}/${TEST_V}/pam-vault-${TEST_V}.tar.gz" || true)
             if [ "$HTTP_CODE" = "200" ]; then
                 DETECTED_VERSION="$TEST_V"
                 break 2
@@ -225,7 +337,7 @@ if [ -n "$DOCKER_VERSION" ] && [ "$DOCKER_MAJOR" -lt 26 ]; then
     DEPS_FILE="deps-${VERSION}.tar.gz"
     DEPS_URL="${DOWNLOAD_BASE_URL}/${VERSION}/${DEPS_FILE}"
     echo "Downloading deps package: $DEPS_URL"
-    curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "$DEPS_URL"
+    curl -K "$CURL_AUTH_CFG" -fLO "$DEPS_URL"
     tar -xvf "$DEPS_FILE"
     cd deps
     echo "Installing deps package..."
@@ -365,10 +477,10 @@ echo "Resolved component versions for release ${VERSION}:"
 echo "  vault=$VAULT_VERSION  pac=$PAC_VERSION  psm=$PSM_VERSION  cpm=$CPM_VERSION"
 echo ""
 echo "Downloading packages..."
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${PSM_VERSION}.tar.gz"
-curl -u "${ZENDESK_EMAIL}:${ZENDESK_PASSWORD}" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${CPM_VERSION}.tar.gz"
+curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
+curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
+curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${PSM_VERSION}.tar.gz"
+curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${CPM_VERSION}.tar.gz"
 
 echo "Extracting packages..."
 for file in ./pam-vault-${VAULT_VERSION}.tar.gz ./pam-pac-${PAC_VERSION}.tar.gz ./pam-psm-${PSM_VERSION}.tar.gz ./pam-cpm-${CPM_VERSION}.tar.gz; do
