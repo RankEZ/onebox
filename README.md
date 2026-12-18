@@ -116,6 +116,38 @@ sudo bash install_onebox_offline.sh <YOUR_SERVER_IP>
 
 ---
 
+## Release Manifest (canonical source)
+
+Both this repo and [`rankez-ansible-upgrade`](https://github.com/RankEZ/rankez-ansible-upgrade)
+carry a copy of the release manifest (`manifest/releases.json`, schema v1) with the
+same format. The **canonical** manifest is **this repo's copy**, published
+read-only via public GitHub raw:
+
+```text
+https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json
+```
+
+`install_onebox_online.sh` and `upgrade_onebox_online.sh` fetch it at runtime
+(no credentials needed; the download server is the fallback).
+
+The ansible repo keeps its own committed copy, refreshed by its
+`tools/fetch_release_manifest.py` (scrapes the Feishu release notes and applies
+its `manifest/overrides.json`). The two copies are kept in sync by convention,
+not mechanically — the files are deliberately **not** merged or moved. To
+report drift between them, run the read-only consistency check:
+
+```bash
+./scripts/check_manifest_sync.sh            # expects a ../rankez-ansible-upgrade checkout
+./scripts/check_manifest_sync.sh /path/to/rankez-ansible-upgrade/manifest/releases.json
+```
+
+Exit codes: `0` = in sync (or sibling copy absent, skipped), `1` = drift,
+`2` = usage error. Details: [`manifest/README.md`](manifest/README.md).
+When a new release is published, update this repo's manifest first, then
+refresh the ansible repo's copy.
+
+---
+
 ## Custom Install Path
 
 By default all components install under `/opt` (`/opt/vault`, `/opt/pac`, `/opt/psm`, `/opt/cpm`).
