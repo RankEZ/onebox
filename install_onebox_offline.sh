@@ -1,9 +1,418 @@
 #!/bin/bash
 # install_onebox_offline.sh
 # RankEZ Multi-OS Unified Offline Installer
-# Last updated: 2026-09-10
+# Last updated: 2026-12-18
 
 set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ===========================================================================
+# Helper functions.
+#
+# Consume the offline-bundle metadata contract produced by
+# rankez-ansible-upgrade (bundle.json schema 1 + packages/SHA256SUMS).
+# Everything lives in one sourceable block so it can be tested without
+# root/docker:
+#
+#     ONEBOX_LIB_MODE=1 source ./install_onebox_offline.sh
+#
+# No jq dependency: bundle.json is read with python3 when present and with
+# a grep/sed fallback otherwise (bash + coreutils only).
+# ===========================================================================
+
+# bundle_meta <bundle.json> <field>
+# Print one field of bundle.json. <field> is one of:
+#   schema release_version target_os os_family include_cp arch components
+# Prints nothing (and returns non-zero) when the field cannot be read.
+bundle_meta() {
+    local f="$1" field="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        m = json.load(fh)
+except Exception:
+    sys.exit(3)
+if not isinstance(m, dict):
+    sys.exit(3)
+field = sys.argv[2]
+out = ""
+if field == "schema":
+    v = m.get("schema")
+    out = "" if v is None else str(v)
+elif field == "release_version":
+    out = str(m.get("release_version") or "")
+elif field == "target_os":
+    out = str(m.get("target_os") or "")
+elif field == "os_family":
+    out = str(m.get("os_family") or "")
+elif field == "include_cp":
+    out = "true" if m.get("include_cp") else "false"
+elif field == "arch":
+    sd = m.get("system_deps") or {}
+    out = str(sd.get("arch") or "")
+elif field == "components":
+    comps = m.get("components") or {}
+    out = " ".join(k + "=" + str((v or {}).get("version", "?"))
+                   for k, v in sorted(comps.items()))
+print(out)
+' "$f" "$field" 2>/dev/null
+    else
+        local line
+        case "$field" in
+            include_cp)
+                line="$(grep -m1 "\"include_cp\"[[:space:]]*:" "$f" 2>/dev/null || true)"
+                case "$line" in
+                    *true*) echo "true" ;;
+                    *false*) echo "false" ;;
+                    *) echo "" ;;
+                esac
+                ;;
+            components)
+                # Structured map: not extractable without python3.
+                echo ""
+                ;;
+            *)
+                grep -m1 "\"$field\"[[:space:]]*:" "$f" 2>/dev/null \
+                    | sed -E 's/^[[:space:]]*"[^"]*":[[:space:]]*"?([^",}]*)"?.*$/\1/'
+                ;;
+        esac
+    fi
+}
+
+# verify_bundle_checksums <payload_dir>
+# Verify packages/SHA256SUMS against the tarballs on disk. Uses sha256sum -c,
+# falling back to shasum -a 256 -c (macOS). Returns 0 when everything
+# verifies (or when no hash tool exists at all), 1 on mismatch/missing file.
+verify_bundle_checksums() {
+    local sums="$1/packages/SHA256SUMS"
+    if [ ! -f "$sums" ]; then
+        echo " [verify] ERROR: packages/SHA256SUMS not found in bundle."
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        if (cd "$1/packages" && sha256sum -c SHA256SUMS); then
+            echo " [verify] packages/SHA256SUMS: all entries OK (sha256sum)"
+            return 0
+        fi
+    elif command -v shasum >/dev/null 2>&1; then
+        if (cd "$1/packages" && shasum -a 256 -c SHA256SUMS); then
+            echo " [verify] packages/SHA256SUMS: all entries OK (shasum -a 256)"
+            return 0
+        fi
+    else
+        echo " [verify] WARNING: neither sha256sum nor shasum available;"
+        echo " [verify]          cannot verify bundle checksums on this host."
+        return 0
+    fi
+    return 1
+}
+
+# norm_arch <arch>; map amd64->x86_64, arm64->aarch64, pass through otherwise.
+norm_arch() {
+    case "$1" in
+        amd64) echo "x86_64" ;;
+        arm64) echo "aarch64" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# fs_of <path>; print the nearest existing ancestor of <path> (for df).
+fs_of() {
+    local p="$1"
+    while [ ! -d "$p" ] && [ "$p" != "/" ]; do
+        p="$(dirname "$p")"
+    done
+    echo "$p"
+}
+
+# df_free_kb <path>; print free KB (1K blocks) of the filesystem holding
+# <path>. Empty output when free space cannot be determined.
+df_free_kb() {
+    local p
+    p="$(fs_of "$1")"
+    df -Pk "$p" 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+# disk_preflight <payload_dir> <install_path> [tmp_dir] [docker_root]
+# Disk-space preflight using the real tarball sizes (plan rule):
+#   staging area   (default /root/packages)     : tarball bytes x 1.2
+#   docker root    (default /var/lib/docker)    : tarball bytes x 3
+#   install path   ($INSTALL_PATH, default /opt): tarball bytes x 1
+# WARN-only when tarball sizes are unknown; FAIL (return 1) when sizes are
+# known and space is insufficient. Never writes anything.
+disk_preflight() {
+    local payload="$1" install_path="$2"
+    local tmp_dir="${3:-/root/packages}"
+    local docker_root="${4:-/var/lib/docker}"
+    local total=0 f sz n_files=0
+    for f in "$payload"/packages/pam-*.tar.gz; do
+        [ -f "$f" ] || continue
+        sz="$(wc -c < "$f" | tr -d ' ')"
+        total=$((total + sz))
+        n_files=$((n_files + 1))
+    done
+    if [ "$total" -eq 0 ]; then
+        echo " [disk] WARNING: cannot determine tarball sizes;"
+        echo " [disk]          skipping disk-space preflight."
+        return 0
+    fi
+    local need_tmp=$((total * 12 / 10))
+    local need_docker=$((total * 3))
+    local need_install=$total
+    echo " [disk] Tarball sizes: $n_files tarballs, $total bytes (~$((total / 1024 / 1024)) MB)"
+    local rc=0
+    local entries=(
+        "staging|$tmp_dir|$need_tmp|x1.2"
+        "docker root|$docker_root|$need_docker|x3"
+        "install path|$install_path|$need_install|x1"
+    )
+    local entry label path need mult avail checked need_kb
+    for entry in "${entries[@]}"; do
+        label="${entry%%|*}"; entry="${entry#*|}"
+        path="${entry%%|*}"; entry="${entry#*|}"
+        need="${entry%%|*}"; entry="${entry#*|}"
+        mult="$entry"
+        checked="$(fs_of "$path")"
+        avail="$(df_free_kb "$path")"
+        if [ -z "$avail" ]; then
+            echo " [disk] WARNING: cannot read free space for $label ($path); skipping."
+            continue
+        fi
+        need_kb=$((need / 1024))
+        if [ "$avail" -lt "$need_kb" ]; then
+            echo " [disk] ERROR: insufficient space for $label ($path):"
+            echo "        need $need_kb MB (exact: $need bytes), free: $avail KB (~$((avail / 1024)) MB)"
+            rc=1
+        else
+            echo " [disk] $label (checked $checked): need $need_kb MB ($mult of tarballs), free ~$((avail / 1024)) MB - OK"
+        fi
+    done
+    return $rc
+}
+
+# bundle_os_check <payload_dir> [host_id] [host_version_id] [host_arch]
+# Compare the bundle's target_os / os_family / arch (bundle.json) against the
+# host. Host values are detected from /etc/os-release + uname -m when the
+# optional arguments are omitted (they exist so tests can pass synthetic
+# values). Prints [os] lines. Returns:
+#   0 = compatible (or mismatch overridden by FORCE=1)
+#   1 = incompatible (and FORCE is not 1)
+#   2 = host OS could not be determined (skipped with a warning)
+bundle_os_check() {
+    local dir="$1"
+    local bj="$dir/bundle.json"
+    if [ ! -f "$bj" ]; then
+        echo " [os] WARNING: no bundle.json in $dir; skipping OS compatibility check."
+        return 2
+    fi
+    local host_id="${2:-}" host_ver="${3:-}" host_arch="${4:-}"
+    local t_os t_fam b_arch
+    t_os="$(bundle_meta "$bj" target_os || true)"
+    t_fam="$(bundle_meta "$bj" os_family || true)"
+    b_arch="$(bundle_meta "$bj" arch || true)"
+
+    if [ -z "$host_id" ] && [ -f /etc/os-release ]; then
+        host_id="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
+    fi
+    if [ -z "$host_ver" ] && [ -f /etc/os-release ]; then
+        host_ver="$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID:-}")"
+    fi
+    if [ -z "$host_arch" ]; then
+        host_arch="$(uname -m 2>/dev/null || true)"
+    fi
+
+    if [ -z "$host_id" ]; then
+        echo " [os] WARNING: cannot determine host OS (/etc/os-release missing or incomplete);"
+        echo " [os]          skipping OS compatibility check."
+        return 2
+    fi
+    if [ -z "$t_os" ] && [ -z "$t_fam" ] && [ -z "$b_arch" ]; then
+        echo " [os] note: bundle.json records no target_os/os_family/arch; nothing to compare."
+        return 0
+    fi
+
+    # Normalize family names: the bundle uses 'ubuntu', this installer's
+    # detection uses 'debian' for the same family.
+    local host_fam bundle_fam
+    case "$host_id" in
+        ubuntu|debian) host_fam="debian" ;;
+        rhel|ol|centos|rocky|almalinux) host_fam="rhel" ;;
+        *) host_fam="other" ;;
+    esac
+    bundle_fam="$t_fam"
+    if [ "$bundle_fam" = "ubuntu" ]; then
+        bundle_fam="debian"
+    fi
+
+    echo " [os] bundle target: ${t_os:-?} (family ${t_fam:-?}, arch ${b_arch:-?})"
+    echo " [os] host detected: $host_id ${host_ver:-?} ${host_arch:-?}"
+
+    local mismatch=""
+    if [ -n "$bundle_fam" ] && [ "$bundle_fam" != "$host_fam" ]; then
+        mismatch="OS family: bundle=$bundle_fam, host=$host_fam ($host_id)"
+    fi
+    local t_ver h_ver_major
+    t_ver="$(printf '%s' "$t_os" | grep -o '[0-9]\+$' || true)"
+    if [ -z "$mismatch" ] && [ -n "$t_ver" ]; then
+        if [ -z "$host_ver" ]; then
+            echo " [os] note: host VERSION_ID unknown; cannot compare OS versions."
+        else
+            h_ver_major="$(printf '%s' "$host_ver" | cut -d. -f1)"
+            if [ "$t_ver" != "$h_ver_major" ]; then
+                mismatch="OS version: bundle targets $t_os, host is $host_id $host_ver"
+            fi
+        fi
+    fi
+    if [ -n "$b_arch" ] && [ -n "$host_arch" ]; then
+        if [ "$(norm_arch "$b_arch")" != "$(norm_arch "$host_arch")" ]; then
+            mismatch="${mismatch:+$mismatch; }architecture: bundle=$b_arch, host=$host_arch"
+        fi
+    else
+        echo " [os] note: architecture unknown on one side (bundle='${b_arch}' host='${host_arch}'); skipping arch comparison."
+    fi
+
+    if [ -z "$mismatch" ]; then
+        echo " [os] OK: bundle is compatible with this host."
+        return 0
+    fi
+    if [ "${FORCE:-0}" = "1" ]; then
+        echo " [os] WARNING: MISMATCH ($mismatch) but FORCE=1 - proceeding anyway."
+        return 0
+    fi
+    echo " [os] ERROR: this bundle is NOT compatible with this host: $mismatch"
+    return 1
+}
+
+# resolve_bundle_payload [search_dir]
+# Print the directory holding the offline payload (bundle.json / packages/).
+# Preference: search_dir itself (payload "next to the script"), then any
+# extracted onebox-offline-*/ subdirectory. Non-zero when nothing found.
+resolve_bundle_payload() {
+    local base="${1:-$SCRIPT_DIR}"
+    local d
+    if [ -f "$base/bundle.json" ] || ls "$base"/packages/pam-*.tar.gz >/dev/null 2>&1; then
+        echo "$base"
+        return 0
+    fi
+    for d in "$base"/onebox-offline-*/; do
+        d="${d%/}"
+        if [ -f "$d/bundle.json" ] || ls "$d"/packages/pam-*.tar.gz >/dev/null 2>&1; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# run_verify_only; the --verify-only flow. Runs every pre-install check
+# (checksums, OS/arch compatibility, disk space) and prints the bundle
+# metadata. No root required, nothing is installed or modified.
+run_verify_only() {
+    echo "=================================================================="
+    echo " RankEZ Onebox - offline bundle verification (--verify-only)"
+    echo " Checks only; nothing is installed or modified."
+    echo "=================================================================="
+    echo ""
+    echo "[+] Script dir    : $SCRIPT_DIR"
+
+    local dir
+    if ! dir="$(resolve_bundle_payload "$SCRIPT_DIR")"; then
+        local tarball
+        tarball="$(ls "$SCRIPT_DIR"/onebox-offline-*.tar.gz "$SCRIPT_DIR"/packages/onebox-offline-*.tar.gz 2>/dev/null | head -n 1 || true)"
+        if [ -n "$tarball" ]; then
+            echo "Error: bundle tarball found ($tarball) but not extracted." >&2
+            echo "  --verify-only checks an extracted bundle directory. Extract it" >&2
+            echo "  next to this script first (tar -xzf), or run the installer" >&2
+            echo "  (sudo bash install_onebox_offline.sh) which extracts automatically." >&2
+        else
+            echo "Error: no offline bundle found next to the script." >&2
+            echo "  Expected bundle.json + packages/pam-*.tar.gz in" >&2
+            echo "  $SCRIPT_DIR (or an extracted onebox-offline-* dir)." >&2
+        fi
+        return 1
+    fi
+    echo "[+] Bundle dir    : $dir"
+
+    if [ ! -f "$dir/bundle.json" ]; then
+        echo "Error: no bundle.json in $dir." >&2
+        echo "  --verify-only requires a bundle generated by" >&2
+        echo "  rankez-ansible-upgrade/scripts/prep_offline_bundle.sh" >&2
+        echo "  (which writes bundle.json + packages/SHA256SUMS)." >&2
+        return 1
+    fi
+
+    echo ""
+    echo "[+] Checking package checksums (packages/SHA256SUMS)..."
+    if ! verify_bundle_checksums "$dir"; then
+        echo "" >&2
+        echo "Error: checksum verification FAILED - the bundle is corrupt or" >&2
+        echo "  was tampered with. Do NOT install it. Re-copy the bundle," >&2
+        echo "  or diagnose with:" >&2
+        echo "    prep_offline_bundle.sh --verify <bundle-dir>" >&2
+        return 1
+    fi
+
+    echo ""
+    echo "[+] Checking OS / architecture compatibility..."
+    local rc=0
+    bundle_os_check "$dir" || rc=$?
+    if [ "$rc" = "1" ]; then
+        echo "" >&2
+        echo "Error: this bundle is NOT compatible with this host (see [os] lines above)." >&2
+        echo "  Override (not recommended): sudo env FORCE=1 bash $0" >&2
+        return 1
+    fi
+
+    echo ""
+    echo "[+] Checking disk space (staging x1.2, docker root x3, install path x1)..."
+    if ! disk_preflight "$dir" "${INSTALL_PATH:-/opt}"; then
+        echo "" >&2
+        echo "Error: insufficient disk space (see [disk] lines above)." >&2
+        return 1
+    fi
+
+    echo ""
+    echo "[+] Bundle metadata:"
+    local field val
+    for field in schema release_version target_os os_family include_cp arch components; do
+        val="$(bundle_meta "$dir/bundle.json" "$field" || true)"
+        echo "      $field: ${val:-<unavailable>}"
+    done
+
+    echo ""
+    echo "VERIFY: OK"
+    echo "  All pre-install checks passed. Install with:"
+    echo "    sudo bash install_onebox_offline.sh"
+    return 0
+}
+
+# Library mode: when sourced with ONEBOX_LIB_MODE=1, only the functions above
+# are defined (for testing); nothing is executed.
+if [ "${ONEBOX_LIB_MODE:-0}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Argument parsing. --verify-only runs the bundle checks and exits (no root
+# required). All other positional arguments behave exactly as before
+# ($1 = IP address).
+# ---------------------------------------------------------------------------
+VERIFY_ONLY=0
+_POS_ARGS=()
+for _a in "$@"; do
+    case "$_a" in
+        --verify-only) VERIFY_ONLY=1 ;;
+        *) _POS_ARGS+=("$_a") ;;
+    esac
+done
+
+if [ "$VERIFY_ONLY" = "1" ]; then
+    run_verify_only
+    exit 0
+fi
 
 # 0. Warning Banner & Root Check
 echo "=================================================================="
@@ -18,8 +427,6 @@ if [ "$EUID" -ne 0 ]; then
     echo "Please re-run this script using sudo or as the root user." >&2
     exit 1
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Custom install path (default /opt). Each component installs under $INSTALL_PATH/<comp>.
 export INSTALL_PATH="${INSTALL_PATH:-/opt}"
@@ -63,26 +470,98 @@ if [ -n "$OFFLINE_BUNDLE" ]; then
     tar -xzf "$OFFLINE_BUNDLE" -C "${SCRIPT_DIR}"
 fi
 
-PAM_VAULT_FILE=$(ls "${SCRIPT_DIR}"/packages/pam-vault-*.tar.gz 2>/dev/null | head -n 1 || true)
+# Locate the payload: bundle.json / packages/ may sit next to the script, or
+# inside the extracted onebox-offline-<os>-v<version>/ directory.
+BUNDLE_PAYLOAD="$(resolve_bundle_payload "$SCRIPT_DIR" || true)"
+if [ -z "$BUNDLE_PAYLOAD" ]; then
+    BUNDLE_PAYLOAD="$SCRIPT_DIR"
+fi
+
+BUNDLE_JSON=""
+if [ -f "${BUNDLE_PAYLOAD}/bundle.json" ]; then
+    BUNDLE_JSON="${BUNDLE_PAYLOAD}/bundle.json"
+    echo "[+] Found bundle.json: $BUNDLE_JSON"
+
+    # (a) Verify packages/SHA256SUMS before anything else.
+    if ! verify_bundle_checksums "$BUNDLE_PAYLOAD"; then
+        echo "" >&2
+        echo "Error: offline bundle failed checksum verification." >&2
+        echo "  Files in ${BUNDLE_PAYLOAD}/packages/ do not match" >&2
+        echo "  packages/SHA256SUMS - the bundle is corrupt or was tampered" >&2
+        echo "  with. Do NOT install it. Re-copy the bundle, or diagnose" >&2
+        echo "  with: prep_offline_bundle.sh --verify <bundle-dir>" >&2
+        exit 1
+    fi
+
+    # (b) OS / architecture compatibility (FORCE=1 overrides).
+    OS_CHECK_RC=0
+    bundle_os_check "$BUNDLE_PAYLOAD" || OS_CHECK_RC=$?
+    if [ "$OS_CHECK_RC" = "1" ]; then
+        echo "" >&2
+        echo "Error: this bundle is NOT compatible with this host (see [os] lines above)." >&2
+        echo "  Override (not recommended): sudo env FORCE=1 bash $0" >&2
+        exit 1
+    fi
+fi
+
+PAM_VAULT_FILE=$(ls "${BUNDLE_PAYLOAD}"/packages/pam-vault-*.tar.gz 2>/dev/null | head -n 1 || true)
 if [ -z "$PAM_VAULT_FILE" ]; then
-    echo "Error: No pam-vault tarball found in ${SCRIPT_DIR}/packages/" >&2
+    echo "Error: No pam-vault tarball found in ${BUNDLE_PAYLOAD}/packages/" >&2
     echo "" >&2
     echo "No offline bundle found. To build one, use the bundle generator from:" >&2
     echo "  https://github.com/RankEZ/rankez-ansible-upgrade" >&2
-    echo "  (scripts/prep_offline_bundle.sh --os rhel|ubuntu --version X.Y.Z [--with-cp])" >&2
+    echo "  (scripts/prep_offline_bundle.sh --os rhel9|rhel10|ubuntu22|ubuntu24 --version X.Y.Z [--with-cp] [--arch x86_64|aarch64])" >&2
     echo "" >&2
     exit 1
 fi
 
-VERSION=$(basename "$PAM_VAULT_FILE" | sed -E 's/pam-vault-(.*)\.tar\.gz/\1/')
+# (d) Version: prefer bundle.json release_version; fall back to parsing the
+#     pam-vault tarball filename when bundle.json is absent.
+VERSION=""
+VERSION_SOURCE="tarball filename"
+BUNDLE_INCLUDE_CP=""
+BUNDLE_COMPONENTS=""
+BUNDLE_TARGET_OS=""
+BUNDLE_OS_FAMILY=""
+BUNDLE_ARCH=""
+if [ -n "$BUNDLE_JSON" ]; then
+    VERSION="$(bundle_meta "$BUNDLE_JSON" release_version || true)"
+    if [ -n "$VERSION" ]; then
+        VERSION_SOURCE="bundle.json"
+    fi
+    BUNDLE_INCLUDE_CP="$(bundle_meta "$BUNDLE_JSON" include_cp || true)"
+    BUNDLE_COMPONENTS="$(bundle_meta "$BUNDLE_JSON" components || true)"
+    BUNDLE_TARGET_OS="$(bundle_meta "$BUNDLE_JSON" target_os || true)"
+    BUNDLE_OS_FAMILY="$(bundle_meta "$BUNDLE_JSON" os_family || true)"
+    BUNDLE_ARCH="$(bundle_meta "$BUNDLE_JSON" arch || true)"
+fi
+if [ -z "$VERSION" ]; then
+    VERSION=$(basename "$PAM_VAULT_FILE" | sed -E 's/pam-vault-(.*)\.tar\.gz/\1/')
+fi
 
 INSTALL_CP=false
-if ls "${SCRIPT_DIR}"/packages/pam-cp-*.tar.gz &>/dev/null; then
-    INSTALL_CP=true
+if [ -n "$BUNDLE_JSON" ] && [ -n "$BUNDLE_INCLUDE_CP" ]; then
+    INSTALL_CP="$BUNDLE_INCLUDE_CP"
+    if [ "$INSTALL_CP" = "true" ] && ! ls "${BUNDLE_PAYLOAD}"/packages/pam-cp-*.tar.gz >/dev/null 2>&1; then
+        echo "Warning: bundle.json says include_cp=true but no pam-cp tarball found;" >&2
+        echo "         disabling CP installation." >&2
+        INSTALL_CP=false
+    fi
+else
+    if ls "${BUNDLE_PAYLOAD}"/packages/pam-cp-*.tar.gz &>/dev/null; then
+        INSTALL_CP=true
+    fi
+fi
+
+# 2b. Disk-space preflight (real tarball sizes; see disk_preflight()).
+if ! disk_preflight "$BUNDLE_PAYLOAD" "$INSTALL_PATH"; then
+    echo "" >&2
+    echo "Error: insufficient disk space for this bundle (see [disk] lines above)." >&2
+    exit 1
 fi
 
 # 3. IP Address Detection / Input
-ADDRESS_ARG=$1
+ADDRESS_ARG="${_POS_ARGS[0]:-}"
 if [ -n "$ADDRESS_ARG" ]; then
     export address="$ADDRESS_ARG"
 else
@@ -107,9 +586,16 @@ echo "              OFFLINE INSTALLATION SUMMARY                        "
 echo "=================================================================="
 echo " Target OS Family   : $OS_FAMILY ($ID)"
 echo " Target IP Address : $address"
-echo " PAM Version        : $VERSION"
-echo " Include CP Package : $INSTALL_CP"
-echo " Package Location   : ${SCRIPT_DIR}"
+echo " PAM Version        : $VERSION (from $VERSION_SOURCE)"
+if [ -n "$BUNDLE_JSON" ]; then
+    echo " Bundle Metadata    : $BUNDLE_JSON"
+    echo " Bundle Target      : ${BUNDLE_TARGET_OS:-?} (family ${BUNDLE_OS_FAMILY:-?}, arch ${BUNDLE_ARCH:-?})"
+    echo " Bundle Components  : ${BUNDLE_COMPONENTS:-<unavailable without python3>}"
+    echo " Include CP Package : $INSTALL_CP (from bundle.json include_cp)"
+else
+    echo " Include CP Package : $INSTALL_CP"
+fi
+echo " Package Location   : $BUNDLE_PAYLOAD"
 echo ""
 echo "------------------------------------------------------------------"
 echo " Expected Firewall Rules ($FIREWALL_TOOL):"
@@ -180,17 +666,17 @@ done
 if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
     echo " -> Missing tools: ${MISSING_PKGS[*]}. Installing from offline bundle..."
     if [ "$OS_FAMILY" = "debian" ]; then
-        if ls "${SCRIPT_DIR}"/system_deps/*.deb 1> /dev/null 2>&1; then
-            dpkg -i --force-depends "${SCRIPT_DIR}"/system_deps/*.deb || true
+        if ls "${BUNDLE_PAYLOAD}"/system_deps/*.deb 1> /dev/null 2>&1; then
+            dpkg -i --force-depends "${BUNDLE_PAYLOAD}"/system_deps/*.deb || true
             apt-get install -f -y 2>/dev/null || true
         else
-            echo " -> Warning: No .deb packages found in ${SCRIPT_DIR}/system_deps/"
+            echo " -> Warning: No .deb packages found in ${BUNDLE_PAYLOAD}/system_deps/"
         fi
     elif [ "$OS_FAMILY" = "rhel" ]; then
-        if ls "${SCRIPT_DIR}"/system_deps/*.rpm 1> /dev/null 2>&1; then
-            dnf localinstall -y "${SCRIPT_DIR}"/system_deps/*.rpm 2>/dev/null || rpm -Uvh --replacepkgs "${SCRIPT_DIR}"/system_deps/*.rpm
+        if ls "${BUNDLE_PAYLOAD}"/system_deps/*.rpm 1> /dev/null 2>&1; then
+            dnf localinstall -y "${BUNDLE_PAYLOAD}"/system_deps/*.rpm 2>/dev/null || rpm -Uvh --replacepkgs "${BUNDLE_PAYLOAD}"/system_deps/*.rpm
         else
-            echo " -> Warning: No .rpm packages found in ${SCRIPT_DIR}/system_deps/"
+            echo " -> Warning: No .rpm packages found in ${BUNDLE_PAYLOAD}/system_deps/"
         fi
     fi
 else
@@ -223,7 +709,7 @@ mkdir -p "$PACKAGE_HOME"
 
 echo "--------------------------------------------------"
 echo "[+] Unpacking PAM tarballs into $PACKAGE_HOME..."
-for file in "${SCRIPT_DIR}"/packages/pam-*.tar.gz; do
+for file in "${BUNDLE_PAYLOAD}"/packages/pam-*.tar.gz; do
     [ -f "$file" ] && tar -xvf "$file" -C "$PACKAGE_HOME"
 done
 
