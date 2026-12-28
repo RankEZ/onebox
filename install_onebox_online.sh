@@ -483,19 +483,47 @@ case "$_chk" in
     404) echo "Error: HTTP 404 - release ${VERSION} (vault ${VAULT_VERSION}) not found on ${DOWNLOAD_BASE_URL}. Check the version / manifest." >&2; exit 1 ;;
     *)   echo "[!] Package pre-check returned HTTP ${_chk:-none}; continuing." >&2 ;;
 esac
+# Resumable download: skip if a complete, valid tarball already exists;
+# otherwise resume a partial *.part file (safe to re-run after an interruption).
+download_pkg() {
+    local name="$1" url="${DOWNLOAD_BASE_URL}/${VERSION}/$1"
+    if [ -s "$name" ] && gzip -t "$name" 2>/dev/null; then
+        echo "[skip] $name already downloaded and valid."
+        return 0
+    fi
+    rm -f "$name"
+    echo "Downloading $name ..."
+    local try
+    for try in 1 2 3; do
+        if curl -K "$CURL_AUTH_CFG" -fL -C - --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o "${name}.part" "$url"; then
+            if gzip -t "${name}.part" 2>/dev/null; then
+                mv -f "${name}.part" "$name"
+                return 0
+            fi
+            echo "[!] $name failed integrity check; re-downloading." >&2
+            rm -f "${name}.part"
+        else
+            echo "[!] Download of $name interrupted (attempt $try/3); resuming..." >&2
+        fi
+    done
+    echo "Error: could not download $name." >&2
+    exit 1
+}
+
 echo "Downloading core packages..."
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${PSM_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${CPM_VERSION}.tar.gz"
+download_pkg "pam-vault-${VAULT_VERSION}.tar.gz"
+download_pkg "pam-pac-${PAC_VERSION}.tar.gz"
+download_pkg "pam-psm-${PSM_VERSION}.tar.gz"
+download_pkg "pam-cpm-${CPM_VERSION}.tar.gz"
 
 if [ "$INSTALL_CP" = "true" ]; then
     echo "Downloading Credential Provider (CP) package..."
-    curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cp-${CP_VERSION}.tar.gz"
+    download_pkg "pam-cp-${CP_VERSION}.tar.gz"
 fi
 
 for file in ./*.tar.gz; do tar xvf "$file"; done
-rm -rf ./pam-*.tar.gz
+# Tarballs are kept so a re-run after a failure skips the download.
+# Delete them manually (rm -f ./pam-*.tar.gz) once the install succeeds.
 
 # Apply custom install path (INSTALL_PATH) to each component's install.conf before install.
 for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
