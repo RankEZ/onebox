@@ -342,7 +342,7 @@ fi
 # 5. Check system required packages
 echo ""
 echo "Checking required system packages..."
-REQUIRED_TOOLS=("curl" "tar" "telnet" "docker" "$FIREWALL_TOOL")
+REQUIRED_TOOLS=("curl" "tar" "openssl" "telnet" "docker" "$FIREWALL_TOOL")
 MISSING_PKGS=()
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -414,7 +414,7 @@ echo "Installing System Dependencies & Docker..."
 
 if [ "$OS_FAMILY" = "debian" ]; then
     apt-get update -y
-    apt-get install -y ca-certificates curl gnupg tar telnet ufw
+    apt-get install -y ca-certificates curl gnupg tar openssl telnet ufw
 
     # Setup Docker Official Repository dynamically for Debian or Ubuntu
     DOCKER_OS=$ID
@@ -442,7 +442,7 @@ elif [ "$OS_FAMILY" = "rhel" ]; then
     dnf install -y dnf-plugins-core
     dnf config-manager --add-repo=https://download.docker.com/linux/centos/docker-ce.repo 2>/dev/null || true
 
-    dnf install -y curl tar telnet docker-ce containerd.io docker-buildx-plugin docker-ce-cli docker-ce-rootless-extras docker-compose-plugin firewalld
+    dnf install -y curl tar openssl telnet docker-ce containerd.io docker-buildx-plugin docker-ce-cli docker-ce-rootless-extras docker-compose-plugin firewalld
 fi
 
 # Enable and start Docker Service
