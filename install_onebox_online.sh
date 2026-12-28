@@ -530,6 +530,84 @@ for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
     [ -f "$conf" ] && sed -i "s|^INSTALL_PATH=.*$|INSTALL_PATH=${INSTALL_PATH}|g" "$conf"
 done
 
+# Optional: custom Docker subnets per component (avoid clashes with enterprise networks).
+# Set via .env or environment before running; unset = component defaults
+# (vault 172.21/16, pac 172.22/16, psm 172.23/16, cpm 172.24/16).
+#   VAULT_COMPONENT_NET, PAC_COMPONENT_NET, PSM_COMPONENT_NET, CPM_COMPONENT_NET  (CIDR)
+#   DR_VAULT_COMPONENT_ADDR  (optional, must be inside VAULT_COMPONENT_NET)
+# Subnets must be inside 10/8, 192.168/16, 172.16/12, 169.254/16 or 127/8 (Spring Boot
+# trusted segments), otherwise PAM logs record the PAC container IP instead of the client IP.
+_ip2int() { local IFS=.; local a b c d; read -r a b c d <<< "$1"; echo $(( (a<<24) + (b<<16) + (c<<8) + d )); }
+
+_valid_ip() {
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local i; for i in 1 2 3 4; do [ "${BASH_REMATCH[$i]}" -le 255 ] || return 1; done
+}
+
+_net_in() { # $1=ip $2=prefix  $3=base $4=base_prefix -> 0 if $1/$2 lies inside $3/$4
+    local ip base m
+    [ "$2" -ge "$4" ] || return 1
+    ip=$(_ip2int "$1"); base=$(_ip2int "$3")
+    m=$(( (0xFFFFFFFF << (32 - $4)) & 0xFFFFFFFF ))
+    [ $(( ip & m )) -eq $(( base & m )) ]
+}
+
+validate_component_net() { # $1=VAR name, uses its value
+    local var="$1" val="${!1}" ip pfx ok=1 t
+    [[ "$val" =~ ^([0-9.]+)/([0-9]{1,2})$ ]] || { echo "Error: $var='$val' is not CIDR (e.g. 10.88.1.0/24)." >&2; exit 1; }
+    ip="${BASH_REMATCH[1]}"; pfx="${BASH_REMATCH[2]}"
+    _valid_ip "$ip" && [ "$pfx" -ge 8 ] && [ "$pfx" -le 29 ] || { echo "Error: $var='$val' invalid (prefix must be /8-/29)." >&2; exit 1; }
+    for t in 10.0.0.0/8 192.168.0.0/16 172.16.0.0/12 169.254.0.0/16 127.0.0.0/8; do
+        _net_in "$ip" "$pfx" "${t%/*}" "${t#*/}" && ok=0 && break
+    done
+    [ "$ok" = 0 ] || { echo "Error: $var=$val is outside the trusted segments (10/8, 192.168/16, 172.16/12, 169.254/16, 127/8)." >&2; exit 1; }
+}
+
+set_conf_var() { # $1=file $2=KEY $3=value ; replaces active or commented line, else appends
+    local f="$1" k="$2" v="$3"
+    [ -f "$f" ] || return 0
+    if grep -qE "^[#[:space:]]*${k}=" "$f"; then
+        sed -i -E "s|^[#[:space:]]*${k}=.*$|${k}=${v}|" "$f"
+    else
+        echo "${k}=${v}" >> "$f"
+    fi
+    echo " -> $(basename "$(dirname "$f")")/install.conf: ${k}=${v}"
+}
+
+apply_component_nets() {
+    local v seen="" n a b
+    for v in VAULT_COMPONENT_NET PAC_COMPONENT_NET PSM_COMPONENT_NET CPM_COMPONENT_NET; do
+        [ -n "${!v}" ] && validate_component_net "$v"
+    done
+    # No two components may share/overlap a subnet
+    for a in VAULT_COMPONENT_NET PAC_COMPONENT_NET PSM_COMPONENT_NET CPM_COMPONENT_NET; do
+        for b in VAULT_COMPONENT_NET PAC_COMPONENT_NET PSM_COMPONENT_NET CPM_COMPONENT_NET; do
+            [[ "$a" < "$b" ]] || continue
+            [ -n "${!a}" ] && [ -n "${!b}" ] || continue
+            if _net_in "${!a%/*}" "${!a#*/}" "${!b%/*}" "${!b#*/}" || _net_in "${!b%/*}" "${!b#*/}" "${!a%/*}" "${!a#*/}"; then
+                echo "Error: $a=${!a} overlaps $b=${!b}." >&2; exit 1
+            fi
+        done
+    done
+    if [ -n "$DR_VAULT_COMPONENT_ADDR" ]; then
+        _valid_ip "$DR_VAULT_COMPONENT_ADDR" || { echo "Error: DR_VAULT_COMPONENT_ADDR is not an IP." >&2; exit 1; }
+        [ -n "$VAULT_COMPONENT_NET" ] && ! _net_in "$DR_VAULT_COMPONENT_ADDR" 32 "${VAULT_COMPONENT_NET%/*}" "${VAULT_COMPONENT_NET#*/}" \
+            && { echo "Error: DR_VAULT_COMPONENT_ADDR must be inside VAULT_COMPONENT_NET." >&2; exit 1; }
+    fi
+    local P="$PACKAGE_HOME"
+    [ -n "$VAULT_COMPONENT_NET" ] && set_conf_var "$P"/pam-vault-*/install.conf VAULT_COMPONENT_NET "$VAULT_COMPONENT_NET"
+    [ -n "$DR_VAULT_COMPONENT_ADDR" ] && set_conf_var "$P"/pam-vault-*/install.conf DR_VAULT_COMPONENT_ADDR "$DR_VAULT_COMPONENT_ADDR"
+    [ -n "$PAC_COMPONENT_NET" ] && set_conf_var "$P"/pam-pac-*/install.conf PAC_COMPONENT_NET "$PAC_COMPONENT_NET"
+    # PSM net must be identical in PAC and PSM install.conf
+    if [ -n "$PSM_COMPONENT_NET" ]; then
+        set_conf_var "$P"/pam-pac-*/install.conf PSM_COMPONENT_NET "$PSM_COMPONENT_NET"
+        set_conf_var "$P"/pam-psm-*/install.conf PSM_COMPONENT_NET "$PSM_COMPONENT_NET"
+    fi
+    [ -n "$CPM_COMPONENT_NET" ] && set_conf_var "$P"/pam-cpm-*/install.conf CPM_COMPONENT_NET "$CPM_COMPONENT_NET"
+    return 0
+}
+apply_component_nets
+
 # C. Credentials Setup
 export VAULT_IP=$address
 export PAC_IP=$address
