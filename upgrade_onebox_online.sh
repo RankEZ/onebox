@@ -337,6 +337,16 @@ CPM_VERSION=$(comp_ver "$VERSION" cpm)
 # PRE-UPGRADE GATES
 # ==============================================================================
 
+# Required tools (the upgrade does not install packages; fail early if missing)
+MISSING_TOOLS=()
+for tool in curl tar openssl; do
+    command -v "$tool" >/dev/null 2>&1 || MISSING_TOOLS+=("$tool")
+done
+if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
+    echo "Error: required tools missing: ${MISSING_TOOLS[*]}. Install them and re-run." >&2
+    exit 1
+fi
+
 # Resumable download: skip if a complete, valid tarball already exists;
 # otherwise resume a partial *.part file (safe to re-run after an interruption).
 download_pkg() {
