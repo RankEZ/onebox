@@ -168,7 +168,7 @@ fi
 echo "--------------------------------------------------"
 echo "[+] Checking and installing local system dependencies..."
 
-REQUIRED_TOOLS=("curl" "tar" "telnet" "docker" "$FIREWALL_TOOL")
+REQUIRED_TOOLS=("curl" "tar" "openssl" "telnet" "docker" "$FIREWALL_TOOL")
 MISSING_PKGS=()
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
