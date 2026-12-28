@@ -206,6 +206,41 @@ Note: `install_onebox_offline.sh` extracts packages to `/root/packages/<version>
 
 ---
 
+## Custom Docker Subnets
+
+Each component runs in its own Docker bridge network. To avoid clashing with existing enterprise
+networks (e.g. `172.2x.0.0/16`), set any of these in `.env` or as environment variables before running
+`install_onebox_online.sh` / `install_onebox_offline.sh`. Unset variables keep the defaults.
+The upgrade script does not change networks.
+
+| Variable | Default | Written to |
+| :--- | :--- | :--- |
+| `VAULT_COMPONENT_NET` | `172.21.0.0/16` | Vault `install.conf` |
+| `PAC_COMPONENT_NET` | `172.22.0.0/16` | PAC `install.conf` |
+| `PSM_COMPONENT_NET` | `172.23.0.0/16` | PAC **and** PSM `install.conf` (must match) |
+| `CPM_COMPONENT_NET` | `172.24.0.0/16` | CPM `install.conf` |
+| `DR_VAULT_COMPONENT_ADDR` | (none) | Vault `install.conf`; must be inside `VAULT_COMPONENT_NET` |
+
+```bash
+sudo VAULT_COMPONENT_NET=10.88.1.0/24 PAC_COMPONENT_NET=10.88.2.0/24 \
+     PSM_COMPONENT_NET=10.88.3.0/24 CPM_COMPONENT_NET=10.88.4.0/24 \
+     bash install_onebox_online.sh <YOUR_SERVER_IP> 5.12.0
+```
+
+The script validates before installing and exits with an error if:
+- a value is not CIDR (prefix `/8`–`/29`);
+- a subnet is outside the Spring Boot trusted segments: `10.0.0.0/8`, `192.168.0.0/16`,
+  `172.16.0.0/12`, `169.254.0.0/16`, `127.0.0.0/8` (otherwise PAM logs record the PAC container IP
+  instead of the real client IP);
+- two components' subnets overlap, or `DR_VAULT_COMPONENT_ADDR` is outside the Vault subnet.
+
+Not handled by the script: Eagle (`EAGLE_COMPONENT_NET`, edit its `install.conf` manually) and Docker's
+default `docker0` bridge (`172.17.0.0/16`). To change `docker0`, add a pool to `/etc/docker/daemon.json`
+(`{"default-address-pools":[{"base":"192.168.1.0/24","size":24}]}`), run `ip link delete docker0`, and
+restart Docker.
+
+---
+
 ## Post-Installation Verification
 
 After installation completes:
