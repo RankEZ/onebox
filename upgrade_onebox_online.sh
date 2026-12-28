@@ -337,6 +337,33 @@ CPM_VERSION=$(comp_ver "$VERSION" cpm)
 # PRE-UPGRADE GATES
 # ==============================================================================
 
+# Resumable download: skip if a complete, valid tarball already exists;
+# otherwise resume a partial *.part file (safe to re-run after an interruption).
+download_pkg() {
+    local name="$1" url="${DOWNLOAD_BASE_URL}/${VERSION}/$1"
+    if [ -s "$name" ] && gzip -t "$name" 2>/dev/null; then
+        echo "[skip] $name already downloaded and valid."
+        return 0
+    fi
+    rm -f "$name"
+    echo "Downloading $name ..."
+    local try
+    for try in 1 2 3; do
+        if curl -K "$CURL_AUTH_CFG" -fL -C - --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o "${name}.part" "$url"; then
+            if gzip -t "${name}.part" 2>/dev/null; then
+                mv -f "${name}.part" "$name"
+                return 0
+            fi
+            echo "[!] $name failed integrity check; re-downloading." >&2
+            rm -f "${name}.part"
+        else
+            echo "[!] Download of $name interrupted (attempt $try/3); resuming..." >&2
+        fi
+    done
+    echo "Error: could not download $name." >&2
+    exit 1
+}
+
 # A. Docker Engine Version Check (deps package required if < 26)
 echo ""
 echo "--------------------------------------------------"
@@ -349,7 +376,7 @@ if [ -n "$DOCKER_VERSION" ] && [ "$DOCKER_MAJOR" -lt 26 ]; then
     DEPS_FILE="deps-${VERSION}.tar.gz"
     DEPS_URL="${DOWNLOAD_BASE_URL}/${VERSION}/${DEPS_FILE}"
     echo "Downloading deps package: $DEPS_URL"
-    curl -K "$CURL_AUTH_CFG" -fLO "$DEPS_URL"
+    download_pkg "$DEPS_FILE"
     tar -xvf "$DEPS_FILE"
     cd deps
     echo "Installing deps package..."
@@ -498,16 +525,17 @@ case "$_chk" in
     *)   echo "[!] Package pre-check returned HTTP ${_chk:-none}; continuing." >&2 ;;
 esac
 echo "Downloading packages..."
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-vault-${VAULT_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-pac-${PAC_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-psm-${PSM_VERSION}.tar.gz"
-curl -K "$CURL_AUTH_CFG" -fLO "${DOWNLOAD_BASE_URL}/${VERSION}/pam-cpm-${CPM_VERSION}.tar.gz"
+download_pkg "pam-vault-${VAULT_VERSION}.tar.gz"
+download_pkg "pam-pac-${PAC_VERSION}.tar.gz"
+download_pkg "pam-psm-${PSM_VERSION}.tar.gz"
+download_pkg "pam-cpm-${CPM_VERSION}.tar.gz"
 
 echo "Extracting packages..."
 for file in ./pam-vault-${VAULT_VERSION}.tar.gz ./pam-pac-${PAC_VERSION}.tar.gz ./pam-psm-${PSM_VERSION}.tar.gz ./pam-cpm-${CPM_VERSION}.tar.gz; do
     tar -xvf "$file"
 done
-rm -f ./pam-*.tar.gz
+# Tarballs are kept so a re-run after a failure skips the download.
+# Delete them manually (rm -f ./pam-*.tar.gz) once the upgrade succeeds.
 
 # Apply custom install path (INSTALL_PATH) to each component's install.conf before upgrade.
 for conf in "$PACKAGE_HOME"/pam-*/install.conf; do
